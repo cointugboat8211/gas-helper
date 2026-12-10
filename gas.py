@@ -136,6 +136,19 @@ def load_retail(db, cfg):
     return {date.fromisoformat(d): p for d, p in rows}
 
 
+def estimate_area(cfg):
+    """Where EIA-based estimates are stored, kept apart from real AAA readings."""
+    return f"{retail_area(cfg)} (EIA estimate)"
+
+
+def load_estimates(db, cfg):
+    """Weekly estimated retail prices, only for dates after the last real AAA reading."""
+    real = load_retail(db, cfg)
+    last_real = max(real, default=date.min)
+    rows = db.execute("SELECT date, price FROM retail_prices WHERE area = ?", (estimate_area(cfg),))
+    return {d: p for d, p in ((date.fromisoformat(d), p) for d, p in rows) if d > last_real}
+
+
 # ---------- data sources ----------
 
 def http_get(url, headers=None, timeout=30):
@@ -165,6 +178,36 @@ def fetch_wholesale(cfg, api_key, days=90):
     if not prices:
         raise RuntimeError(f"EIA returned no data for series {cfg['eia_series']}")
     return prices
+
+
+def fetch_retail_estimate(cfg, api_key, real_retail):
+    """Fallback when AAA can't be read: EIA's weekly regional retail average, shifted by how far
+    the AAA metro price has typically sat above or below it.
+
+    Returns ({week_date: estimated price}, offset). Weekly and regional, so it misses the
+    metro's overnight spikes; good enough to keep the call going, not as sharp as AAA.
+    """
+    series = cfg.get("retail_fallback_series", "EMM_EPMR_PTE_R20_DPG")
+    params = urllib.parse.urlencode({
+        "api_key": api_key,
+        "frequency": "weekly",
+        "data[0]": "value",
+        "facets[series][]": series,
+        "sort[0][column]": "period",
+        "sort[0][direction]": "desc",
+        "length": 52,
+    })
+    try:
+        body = http_get("https://api.eia.gov/v2/petroleum/pri/gnd/data/?" + params)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"EIA retail API returned HTTP {e.code}") from None
+    weekly = {date.fromisoformat(r["period"]): float(r["value"])
+              for r in json.loads(body)["response"]["data"] if r["value"] is not None}
+    overlap = sorted(d for d in weekly if d in real_retail)[-cfg.get("retail_fallback_weeks", 8):]
+    if len(overlap) < 3:
+        raise RuntimeError(f"Not enough AAA history to calibrate the EIA estimate ({len(overlap)} weeks)")
+    offset = statistics.median(real_retail[d] - weekly[d] for d in overlap)
+    return {d: round(p + offset, 3) for d, p in weekly.items()}, offset
 
 
 def fetch_rbob():
@@ -576,6 +619,7 @@ def notify(cfg, title, message, tags="fuelpump", priority="3"):
 
 def build_page(db, cfg, today, days=30):
     retail = load_retail(db, cfg)
+    estimates = load_estimates(db, cfg)
     wholesale = load_wholesale(db)
     calls = {date.fromisoformat(r[0]): r[1:] for r in
              db.execute("SELECT date, call, reason, fair, fuel_percent FROM calls")}
@@ -588,7 +632,7 @@ def build_page(db, cfg, today, days=30):
         call, reason, stored_fair, _ = calls.get(d, (None, None, None, None))
         # Days with a call keep the fair price that call was made with.
         fair = stored_fair if stored_fair is not None else fair_price(wholesale, d, margin)[0]
-        rows.append({"date": d.isoformat(), "retail": retail.get(d), "fair": fair,
+        rows.append({"date": d.isoformat(), "retail": retail.get(d, estimates.get(d)), "fair": fair,
                      "call": call, "reason": reason, "outcome": outcomes.get(d)})
     ws_latest = max(wholesale) if wholesale else None
     data = {
@@ -610,6 +654,7 @@ def build_page(db, cfg, today, days=30):
         "generated": eastern_now().strftime("%b %d, %Y %I:%M %p ET"),
         "stamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "repo": cfg.get("github_repo", ""),
+        "retail_estimated": bool(estimates),
     }
     blob = json.dumps(data).replace("</", "<\\/")
     PAGE_OUT.parent.mkdir(exist_ok=True)
@@ -645,7 +690,13 @@ def run(args):
     if not api_key:
         raise RuntimeError("EIA_API_KEY is not set (see README)")
 
-    state_html = http_get(f"https://gasprices.aaa.com/?state={cfg['state']}")
+    # AAA started showing automated requests a Cloudflare challenge in Dec 2026. Keep trying it
+    # (it's the better source), and fall back to an EIA-based estimate while it's blocked.
+    try:
+        state_html = http_get(f"https://gasprices.aaa.com/?state={cfg['state']}")
+    except Exception as e:
+        state_html = None
+        print(f"  (AAA unavailable: {e}; using the EIA-based estimate)")
     # The first run after an upgrade backfills ~4 years; later runs only need recent days.
     have = db.execute("SELECT COUNT(*) FROM wholesale").fetchone()[0]
     db.executemany("INSERT OR REPLACE INTO wholesale VALUES (?, ?)",
@@ -658,13 +709,25 @@ def run(args):
             db.execute(f"INSERT OR {verb} INTO rbob VALUES (?, ?)", (d.isoformat(), p))
     except Exception as e:
         print(f"  (skipping daily RBOB price: {e})")
-    as_of, price, backfill = fetch_retail(cfg, state_html)
-    db.execute("INSERT OR REPLACE INTO retail_prices VALUES (?, ?, ?, 'aaa')",
-               (as_of.isoformat(), area, price))
-    db.executemany("INSERT OR IGNORE INTO retail_prices VALUES (?, ?, ?, 'aaa-backfill')",
-                   [(d.isoformat(), area, p) for d, p in backfill.items()])
-    db.commit()
-    store_county_prices(db, as_of, state_html, cfg)
+    estimated = state_html is None
+    if not estimated:
+        as_of, price, backfill = fetch_retail(cfg, state_html)
+        db.execute("INSERT OR REPLACE INTO retail_prices VALUES (?, ?, ?, 'aaa')",
+                   (as_of.isoformat(), area, price))
+        db.executemany("INSERT OR IGNORE INTO retail_prices VALUES (?, ?, ?, 'aaa-backfill')",
+                       [(d.isoformat(), area, p) for d, p in backfill.items()])
+        db.commit()
+        store_county_prices(db, as_of, state_html, cfg)
+    else:
+        weekly, offset = fetch_retail_estimate(cfg, api_key, load_retail(db, cfg))
+        last_real = max(load_retail(db, cfg), default=date.min)
+        db.executemany("INSERT OR REPLACE INTO retail_prices VALUES (?, ?, ?, 'eia-est')",
+                       [(d.isoformat(), estimate_area(cfg), p) for d, p in weekly.items() if d > last_real])
+        db.commit()
+        week = max(weekly)
+        # Decide as of today so the daily wholesale signals stay current; the retail figure is
+        # the latest weekly estimate carried forward (in memory only, never stored for today).
+        as_of, price = today, weekly[week]
 
     try:
         fuel = read_fuel_percent()
@@ -673,9 +736,15 @@ def run(args):
         print(f"  (couldn't read the truck's fuel level: {e})")
 
     retail = load_retail(db, cfg)
+    if estimated:
+        retail = {**load_estimates(db, cfg), **retail, as_of: price}
     wholesale = load_wholesale(db)
     call, reason = decide(retail, wholesale, cfg, as_of, load_prices(db, "rbob"))
     reason, quiet = tank_advice(call, reason, fuel, cfg)
+    if estimated:
+        reason = re.sub(r" \(Only \d+ days of retail history so far\.\)", "", reason)
+        reason += (f" (Estimated price: AAA is blocking automated reads, so this uses EIA's weekly "
+                   f"Midwest average for {week:%b %d} {offset:+.2f} - less precise than usual.)")
     margin, rolling = current_margin(retail, wholesale, cfg, as_of)
     fair, ws_date = fair_price(wholesale, as_of, margin)
     db.execute(
@@ -694,7 +763,7 @@ def run(args):
     build_page(db, cfg, today)
 
     print(f"{call}: {reason}")
-    print(f"  retail ${price:.3f} (AAA {area}, as of {as_of})  wholesale ${wholesale[ws_date]:.3f} "
+    print(f"  retail ${price:.3f} ({f'EIA estimate, week of {week}' if estimated else f'AAA {area}, as of {as_of}'})  wholesale ${wholesale[ws_date]:.3f} "
           f"({ws_date})  fair ${fair:.3f}  "
           f"margin ${margin:.3f} ({'rolling' if rolling else 'fixed'})"
           + (f"  tank {fuel:.0f}%" if fuel is not None else ""))

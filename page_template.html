@@ -88,6 +88,12 @@
   #refresh, #fetch, #token-save { white-space: nowrap; font: inherit; font-weight: 600; color: var(--ink); background: var(--surface);
              border: 1px solid var(--border); border-radius: 8px; padding: 8px 14px; cursor: pointer; }
   #refresh:disabled, #fetch:disabled { color: var(--muted); }
+  #report-form { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  #report-price, #report-date { font: inherit; padding: 8px 10px; border-radius: 8px; min-width: 0;
+           border: 1px solid var(--axis); background: var(--page); color: var(--ink); }
+  #report-price { width: 7em; }
+  #report-add { white-space: nowrap; font: inherit; font-weight: 600; color: var(--ink); background: var(--surface);
+           border: 1px solid var(--border); border-radius: 8px; padding: 8px 14px; cursor: pointer; }
   #pull { position: fixed; top: 0; left: 50%; z-index: 2; opacity: 0; pointer-events: none;
           transform: translate(-50%, -40px); background: var(--surface); color: var(--ink-2);
           border: 1px solid var(--border); border-radius: 16px; padding: 6px 14px; font-size: 13px;
@@ -156,6 +162,19 @@
     <p class="reason" id="reason"></p>
     <div class="stats" id="stats"></div>
     <p class="reason" id="spike" style="margin-top:12px"></p>
+  </section>
+
+  <section class="card" id="report-card" hidden>
+    <h2>Saw a price?</h2>
+    <p class="reason">Enter the regular price from a sign or the pump. It's used as the real price
+      (for that day and the next two) instead of the estimate.</p>
+    <div id="report-form">
+      <input id="report-price" type="number" inputmode="decimal" step="0.01" min="1" max="10"
+             placeholder="3.29" aria-label="Price per gallon">
+      <input id="report-date" type="date" aria-label="Date seen">
+      <button id="report-add" type="button">Save price</button>
+    </div>
+    <div id="report-status" class="reason" role="status"></div>
   </section>
 
   <section class="card">
@@ -266,7 +285,7 @@ const tokenStore = {
   get() { try { return localStorage.getItem("gh_token"); } catch { return null; } },
   set(v) { try { v ? localStorage.setItem("gh_token", v) : localStorage.removeItem("gh_token"); } catch {} },
 };
-const fetchStatus = msg => { $("fetch-status").textContent = msg; $("trip-status").textContent = msg; };
+const fetchStatus = msg => { for (const id of ["fetch-status", "trip-status", "report-status"]) $(id).textContent = msg; };
 let lastRequest = [];
 const askForToken = () => { $("token-panel").hidden = false; $("token").focus(); };
 async function getNewPrices(extra = {}, waiting = "Fetching new prices… this usually takes a minute or two.") {
@@ -308,6 +327,20 @@ if (D.repo) {
     if (!v) return;
     tokenStore.set(v); $("token").value = ""; $("token-panel").hidden = true;
     getNewPrices(...lastRequest);
+  });
+}
+
+// --- report a price you saw ---
+if (D.repo) {
+  $("report-card").hidden = false;
+  const localToday = () => { const n = new Date(); n.setMinutes(n.getMinutes() - n.getTimezoneOffset()); return n.toISOString().slice(0, 10); };
+  $("report-date").value = $("report-date").max = localToday();
+  $("report-add").addEventListener("click", () => {
+    const price = parseFloat($("report-price").value), when = $("report-date").value;
+    if (!(price > 1 && price < 10)) { $("report-status").textContent = "Enter the price per gallon, like 3.29."; return; }
+    const extra = { price_report: price.toFixed(3) };
+    if (when && when !== localToday()) extra.price_date = when;
+    getNewPrices(extra, `Saving $${price.toFixed(2)} and redoing the call… this usually takes a minute or two.`);
   });
 }
 
@@ -482,8 +515,8 @@ for (const d of [...days].reverse()) {
 }
 $("foot").textContent = `Updated ${D.generated}. Fair = NY Harbor wholesale gasoline (EIA` +
   (D.wholesale_date ? `, latest ${fmtDate(D.wholesale_date, { month: "short", day: "numeric" })}` : "") +
-  `) + $${D.margin.toFixed(2)} taxes/margin (${D.margin_note}). Retail: AAA ${D.area} average` +
-  (D.retail_estimated ? "; recent weeks estimated from EIA's weekly Midwest average while AAA blocks automated reads." : ".");
+  `) + $${D.margin.toFixed(2)} taxes/margin (${D.margin_note}). Retail: AAA ${D.area} average and prices you report` +
+  (D.retail_estimated ? "; days with neither are estimated from EIA's weekly Midwest average while AAA blocks automated reads." : ".");
 
 // --- scorecard ---
 $("retail-label").textContent = `Retail (${D.area} average, regular)`;

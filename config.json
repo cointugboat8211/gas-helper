@@ -38,5 +38,6 @@
   "page_url": "https://cointugboat8211.github.io/gas-helper/",
   "github_repo": "cointugboat8211/gas-helper",
   "retail_fallback_series": "EMM_EPMR_PTE_R20_DPG",
-  "retail_fallback_weeks": 8
+  "retail_fallback_points": 8,
+  "report_fresh_days": 2
 }

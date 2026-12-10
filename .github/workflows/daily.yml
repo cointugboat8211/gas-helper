@@ -18,6 +18,12 @@ on:
       trip_remove:
         description: ID of a trip to remove
         type: string
+      price_report:
+        description: A pump price you saw (e.g. 3.29); used as the real retail price
+        type: string
+      price_date:
+        description: Date of that price (YYYY-MM-DD, default today)
+        type: string
 
 permissions:
   contents: write
@@ -41,6 +47,12 @@ jobs:
         run: |
           if [ -n "$TRIP_REMOVE" ]; then python gas.py trip-remove "$TRIP_REMOVE"; fi
           if [ -n "$TRIP_DESTINATION" ]; then python gas.py trip-add "$TRIP_DESTINATION" "$TRIP_DATE"; fi
+      - name: Record reported price
+        if: inputs.price_report != ''
+        env:
+          PRICE_REPORT: ${{ inputs.price_report }}
+          PRICE_DATE: ${{ inputs.price_date }}
+        run: python gas.py price-add "$PRICE_REPORT" $PRICE_DATE
       - name: Make the call
         env:
           EIA_API_KEY: ${{ secrets.EIA_API_KEY }}

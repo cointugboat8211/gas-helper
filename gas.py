@@ -141,12 +141,39 @@ def estimate_area(cfg):
     return f"{retail_area(cfg)} (EIA estimate)"
 
 
+def last_aaa_date(db, cfg):
+    row = db.execute("SELECT MAX(date) FROM retail_prices WHERE area = ? AND source = 'aaa'",
+                     (retail_area(cfg),)).fetchone()
+    return date.fromisoformat(row[0]) if row[0] else date.min
+
+
+def load_reports(db, cfg):
+    """Pump prices the user entered by hand, as {date: price}."""
+    rows = db.execute("SELECT date, price FROM retail_prices WHERE area = ? AND source = 'reported'",
+                      (retail_area(cfg),))
+    return {date.fromisoformat(d): p for d, p in rows}
+
+
+def add_report(db, cfg, price, day):
+    """Record a price the user saw. It counts as the real retail price for that day, and AAA
+    never overwrites it."""
+    if not 1 < price < 10:
+        raise ValueError(f"${price} doesn't look like a price per gallon")
+    today = eastern_now().date()
+    if not today - timedelta(days=14) <= day <= today:
+        raise ValueError(f"{day} is not within the last two weeks")
+    db.execute("INSERT OR REPLACE INTO retail_prices VALUES (?, ?, ?, 'reported')",
+               (day.isoformat(), retail_area(cfg), round(price, 3)))
+    db.commit()
+
+
 def load_estimates(db, cfg):
-    """Weekly estimated retail prices, only for dates after the last real AAA reading."""
-    real = load_retail(db, cfg)
-    last_real = max(real, default=date.min)
+    """Weekly estimated retail prices, for dates after the last AAA reading that have no
+    reported price."""
+    real, last_aaa = load_retail(db, cfg), last_aaa_date(db, cfg)
     rows = db.execute("SELECT date, price FROM retail_prices WHERE area = ?", (estimate_area(cfg),))
-    return {d: p for d, p in ((date.fromisoformat(d), p) for d, p in rows) if d > last_real}
+    return {d: p for d, p in ((date.fromisoformat(d), p) for d, p in rows)
+            if d > last_aaa and d not in real}
 
 
 # ---------- data sources ----------
@@ -203,10 +230,15 @@ def fetch_retail_estimate(cfg, api_key, real_retail):
         raise RuntimeError(f"EIA retail API returned HTTP {e.code}") from None
     weekly = {date.fromisoformat(r["period"]): float(r["value"])
               for r in json.loads(body)["response"]["data"] if r["value"] is not None}
-    overlap = sorted(d for d in weekly if d in real_retail)[-cfg.get("retail_fallback_weeks", 8):]
-    if len(overlap) < 3:
-        raise RuntimeError(f"Not enough AAA history to calibrate the EIA estimate ({len(overlap)} weeks)")
-    offset = statistics.median(real_retail[d] - weekly[d] for d in overlap)
+    # Calibrate against the latest real prices (AAA or the user's reports), each compared with
+    # the EIA week it falls in, so reports pull the estimate toward the stations actually used.
+    def week_of(d):
+        weeks = [w for w in weekly if d - timedelta(days=6) <= w <= d]
+        return max(weeks) if weeks else None
+    points = [d for d in sorted(real_retail) if week_of(d)][-cfg.get("retail_fallback_points", 8):]
+    if len(points) < 3:
+        raise RuntimeError(f"Not enough price history to calibrate the EIA estimate ({len(points)} days)")
+    offset = statistics.median(real_retail[d] - weekly[week_of(d)] for d in points)
     return {d: round(p + offset, 3) for d, p in weekly.items()}, offset
 
 
@@ -712,22 +744,43 @@ def run(args):
     estimated = state_html is None
     if not estimated:
         as_of, price, backfill = fetch_retail(cfg, state_html)
-        db.execute("INSERT OR REPLACE INTO retail_prices VALUES (?, ?, ?, 'aaa')",
-                   (as_of.isoformat(), area, price))
+        db.execute("INSERT INTO retail_prices VALUES (?, ?, ?, 'aaa') ON CONFLICT(date, area) DO UPDATE "
+                   "SET price = excluded.price, source = excluded.source "
+                   "WHERE retail_prices.source != 'reported'", (as_of.isoformat(), area, price))
         db.executemany("INSERT OR IGNORE INTO retail_prices VALUES (?, ?, ?, 'aaa-backfill')",
                        [(d.isoformat(), area, p) for d, p in backfill.items()])
         db.commit()
         store_county_prices(db, as_of, state_html, cfg)
     else:
-        weekly, offset = fetch_retail_estimate(cfg, api_key, load_retail(db, cfg))
-        last_real = max(load_retail(db, cfg), default=date.min)
-        db.executemany("INSERT OR REPLACE INTO retail_prices VALUES (?, ?, ?, 'eia-est')",
-                       [(d.isoformat(), estimate_area(cfg), p) for d, p in weekly.items() if d > last_real])
-        db.commit()
-        week = max(weekly)
-        # Decide as of today so the daily wholesale signals stay current; the retail figure is
-        # the latest weekly estimate carried forward (in memory only, never stored for today).
-        as_of, price = today, weekly[week]
+        # Decide as of today so the daily wholesale signals stay current. Today's retail figure
+        # (kept in memory only) is, in order: a price reported today, one reported in the last
+        # `report_fresh_days` days (prices here move ~5c a day, ~15c over three), or the estimate.
+        as_of = today
+        reports = {d: p for d, p in load_reports(db, cfg).items() if d <= today}
+        latest = max(reports, default=None)
+        try:
+            weekly, offset = fetch_retail_estimate(cfg, api_key, load_retail(db, cfg))
+            db.executemany("INSERT OR REPLACE INTO retail_prices VALUES (?, ?, ?, 'eia-est')",
+                           [(d.isoformat(), estimate_area(cfg), p) for d, p in weekly.items()
+                            if d > last_aaa_date(db, cfg)])
+            db.commit()
+        except Exception as e:
+            if latest is None or (today - latest).days > cfg.get("report_fresh_days", 2):
+                raise
+            print(f"  (skipping the EIA estimate: {e})")
+        if latest is not None and (today - latest).days <= cfg.get("report_fresh_days", 2):
+            price = reports[latest]
+            basis = ("Price: the ${:.2f} you reported today.".format(price) if latest == today else
+                     f"Price: the ${price:.2f} you reported {latest:%b %d}; prices here often move "
+                     f"5-10c a day, so report again to sharpen it.")
+            label = f"your report, {latest}"
+        else:
+            week = max(weekly)
+            price = weekly[week]
+            basis = (f"Estimated price: no recent price reported and AAA blocks automated reads, so "
+                     f"this is EIA's weekly Midwest average for {week:%b %d} {offset:+.2f}, which can be "
+                     f"off by ~20c. Report a price in the app to sharpen it.")
+            label = f"EIA estimate, week of {week}"
 
     try:
         fuel = read_fuel_percent()
@@ -743,8 +796,7 @@ def run(args):
     reason, quiet = tank_advice(call, reason, fuel, cfg)
     if estimated:
         reason = re.sub(r" \(Only \d+ days of retail history so far\.\)", "", reason)
-        reason += (f" (Estimated price: AAA is blocking automated reads, so this uses EIA's weekly "
-                   f"Midwest average for {week:%b %d} {offset:+.2f} - less precise than usual.)")
+        reason += f" ({basis})"
     margin, rolling = current_margin(retail, wholesale, cfg, as_of)
     fair, ws_date = fair_price(wholesale, as_of, margin)
     db.execute(
@@ -763,7 +815,7 @@ def run(args):
     build_page(db, cfg, today)
 
     print(f"{call}: {reason}")
-    print(f"  retail ${price:.3f} ({f'EIA estimate, week of {week}' if estimated else f'AAA {area}, as of {as_of}'})  wholesale ${wholesale[ws_date]:.3f} "
+    print(f"  retail ${price:.3f} ({label if estimated else f'AAA {area}, as of {as_of}'})  wholesale ${wholesale[ws_date]:.3f} "
           f"({ws_date})  fair ${fair:.3f}  "
           f"margin ${margin:.3f} ({'rolling' if rolling else 'fixed'})"
           + (f"  tank {fuel:.0f}%" if fuel is not None else ""))
@@ -806,6 +858,9 @@ def main():
     p_add.add_argument("date", help="travel date, YYYY-MM-DD")
     sub.add_parser("trip-remove", help="drop a trip").add_argument("id")
     sub.add_parser("trips", help="list upcoming trips")
+    p_price = sub.add_parser("price-add", help="record a pump price you saw (used as the real price)")
+    p_price.add_argument("price", type=float, help="e.g. 3.29")
+    p_price.add_argument("date", nargs="?", help="YYYY-MM-DD, default today (Eastern)")
     args = parser.parse_args()
 
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # Windows consoles choke on ¢
@@ -825,6 +880,14 @@ def main():
         kept = [t for t in trips.load_trips() if t["id"] != args.id]
         trips.save_trips(kept)
         print(f"{len(kept)} trip(s) left")
+    elif args.command == "price-add":
+        cfg = load_config()
+        day = date.fromisoformat(args.date) if args.date else eastern_now().date()
+        try:
+            add_report(open_db(cfg), cfg, args.price, day)
+        except ValueError as e:
+            sys.exit(f"ERROR: {e}")
+        print(f"Recorded ${args.price:.3f} for {day}")
     elif args.command == "trips":
         for t in trips.active_trips(eastern_now().date()):
             print(f"{t['id']}  {t['date']}  {t['destination']}  {t['miles']} mi")

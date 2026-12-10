@@ -74,6 +74,19 @@ and stored only on that device:
 If that token ever leaked, the most someone could do is start or cancel this repo's job.
 Delete it at <https://github.com/settings/personal-access-tokens> to revoke it.
 
+## Reporting prices you see
+
+Since Dec 2026 AAA blocks automated reads of its price page (a Cloudflare bot check). The app
+still tries AAA first on every run. While AAA is blocked, today's retail price comes from:
+
+1. a price you reported for today, or one from the last 2 days (`report_fresh_days`), otherwise
+2. an estimate: EIA's weekly Midwest average plus the median gap between it and your recent
+   reports or AAA readings. It can be off by about 20c, so report prices when you can.
+
+To report a price, use the **Saw a price?** box on the page (it uses the same GitHub token as
+the other buttons), or run `python gas.py price-add 3.29 [YYYY-MM-DD]`. Reported prices count
+as real retail history, and AAA never overwrites them.
+
 ## Road trips
 
 The **Trips** tab plans gas stops for a drive. Add a trip (destination and date) from the app,

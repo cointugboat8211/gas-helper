@@ -181,7 +181,7 @@ def load_estimates(db, cfg):
 def http_get(url, headers=None, timeout=30):
     # EIA's CDN (since 2026-12-19) refuses unrecognized User-Agents with 403 "Access Denied",
     # so EIA calls send Python's own default UA instead of ours.
-    ua = {} if url.startswith("https://api.eia.gov/") else {"User-Agent": USER_AGENT}
+    ua = {} if urllib.parse.urlsplit(url).hostname.endswith("eia.gov") else {"User-Agent": USER_AGENT}
     req = urllib.request.Request(url, headers={**ua, **(headers or {})})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read().decode("utf-8", errors="replace")
